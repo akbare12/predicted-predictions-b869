@@ -13,6 +13,7 @@ Each position is entered in two tranches, which also keeps the fill
 count comfortably above the minimum without concentrating risk.
 """
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -57,7 +58,7 @@ def fetch(url, payload=None, auth=False):
                 return json.loads(resp.read().decode())
         except HTTPError as exc:
             raise RuntimeError(f"HTTP {exc.code} {url}: {exc.read().decode(errors='replace')[:300]}") from exc
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             if attempt + 1 == attempts:
                 raise
             time.sleep(2 * (attempt + 1))
@@ -77,7 +78,7 @@ def symbol_for(slug, side, token):
 def open_symbols():
     listed, cursor = set(), ""
     while True:
-        path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=500"
+        path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=100"
         if cursor:
             path += f"&cursor={quote(cursor, safe='')}"
         page = fetch(API + path, auth=True)
