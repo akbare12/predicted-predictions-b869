@@ -116,7 +116,7 @@ def open_symbols():
 
 def gamma_markets():
     markets = []
-    for offset in range(0, 600, 100):
+    for offset in range(0, 400, 100):
         url = ("https://gamma-api.polymarket.com/markets?active=true&closed=false"
                f"&order=volume24hr&ascending=false&limit=100&offset={offset}")
         batch = fetch(url)
@@ -124,16 +124,6 @@ def gamma_markets():
             break
         markets.extend(batch)
     return markets
-
-
-def books(tokens):
-    out = {}
-    for doc in fetch("https://clob.polymarket.com/books", [{"token_id": t} for t in tokens]):
-        bids = [float(x["price"]) for x in doc.get("bids") or []]
-        asks = [float(x["price"]) for x in doc.get("asks") or []]
-        if bids and asks:
-            out[doc["asset_id"]] = (max(bids), min(asks))
-    return out
 
 
 def candidates(listed):
@@ -167,7 +157,15 @@ def candidates(listed):
             # Discount per unit of variance: (1-p) reward against p*(1-p) risk,
             # gently boosted by flow so fills track the public book.
             score = (1.0 - price) / max(price * (1.0 - price), 1e-6) * math.log10(volume)
+            # Gamma quotes the YES book; the NO book is its mirror image.
+            yes_bid = float(market.get("bestBid") or 0)
+            yes_ask = float(market.get("bestAsk") or 0)
+            if side == "YES":
+                bid, ask = yes_bid, yes_ask
+            else:
+                bid, ask = 1.0 - yes_ask, 1.0 - yes_bid
             rows.append({"symbol": symbol, "token": str(token), "price": price,
+                         "bid": bid, "ask": ask,
                          "volume": volume, "ends": ends, "event": event, "score": score})
             seen_events.add(event)
     rows.sort(key=lambda r: r["score"], reverse=True)
@@ -192,16 +190,15 @@ def main():
         picks.append(row)
         if len(picks) >= BASKET * 2:  # keep spares for spread filtering
             break
-    book = books([p["token"] for p in picks])
     final = []
     for row in picks:
-        if row["token"] not in book:
+        bid, ask = row["bid"], row["ask"]
+        if bid <= 0 or ask <= bid:
             continue
-        bid, ask = book[row["token"]]
         mid = (bid + ask) / 2
         if ask - bid > MAX_SPREAD or not (PRICE_LO - 0.02 <= mid <= PRICE_HI + 0.01):
             continue
-        row.update(bid=bid, ask=ask, mid=mid)
+        row["mid"] = mid
         final.append(row)
         if len(final) >= BASKET:
             break
