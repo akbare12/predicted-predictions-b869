@@ -1,0 +1,211 @@
+"""Discount Favourite Basket (family C) for predicted-predictions-week-01.
+
+Idea: MPPM with gamma=10 punishes variance hard, so this bot does not chase
+longshots. It buys a wide basket of clear favourites priced 0.75-0.90 on
+Polymarket (either side of a market, whichever side is the favourite),
+spread over distinct events, for a total of roughly 28% of paper equity.
+Each favourite is bought at a discount to its $1 settlement value; the
+basket harvests that discount as prices converge, while diversification
+and modest sizing keep daily swings small.
+
+Every race order is a prediction contract tagged mf1.<commit8>.<n>.
+Each position is entered in two tranches, which also keeps the fill
+count comfortably above the minimum without concentrating risk.
+"""
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+API = (os.environ.get("PREDICTED_API_URL") or "https://api.predicted.gg").rstrip("/")
+KEY = os.environ.get("CT_API_KEY", "").strip()
+COMMIT8 = os.environ.get("RACE_COMMIT8", "").strip().lower()
+UA = "discount-favourite-basket/1.0"
+
+PRICE_LO = 0.75          # favourite band, lower edge (bigger discount)
+PRICE_HI = 0.90          # favourite band, upper edge
+BASKET = 9               # distinct events held at once
+TOTAL_FRAC = 0.28        # share of equity deployed (inside the 20-35% band)
+MAX_SPREAD = 0.035       # only liquid books
+MIN_VOLUME_24H = 20000   # only markets with real flow
+TRANCHES = 2             # entry split per position
+# Prefer markets resolving during or shortly after the race window so the
+# discount is realised inside the scoring period, not months later.
+END_MIN = datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp()
+END_MAX = datetime(2027, 1, 10, tzinfo=timezone.utc).timestamp()
+
+
+def fetch(url, payload=None, auth=False):
+    data = None if payload is None else json.dumps(payload).encode()
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": UA}
+    if auth:
+        headers["Authorization"] = f"Bearer {KEY}"
+    req = Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
+    try:
+        with urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+    except HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code} {url}: {exc.read().decode(errors='replace')[:300]}") from exc
+
+
+def symbol_for(slug, side, token):
+    """predicted.gg symbol for one side of a Polymarket market."""
+    suffix = f"_{side}.POLYMARKET"
+    name = re.sub(r"[^A-Z0-9]+", "_", slug.upper()).strip("_")
+    room = 64 - len(suffix)
+    if len(name) > room:
+        digest = hashlib.sha256(f"{name}:{token}".encode()).hexdigest()[:8].upper()
+        name = f"{name[:room - 9].rstrip('_')}_{digest}"
+    return name + suffix
+
+
+def open_symbols():
+    listed, cursor = set(), ""
+    while True:
+        path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=500"
+        if cursor:
+            path += f"&cursor={quote(cursor, safe='')}"
+        page = fetch(API + path, auth=True)
+        for item in page.get("items", []):
+            if item.get("tradable") and not item.get("close_only"):
+                listed.add(item["symbol"])
+        cursor = page.get("next_cursor") if page.get("has_more") else ""
+        if not cursor:
+            return listed
+
+
+def gamma_markets():
+    markets = []
+    for offset in range(0, 600, 100):
+        url = ("https://gamma-api.polymarket.com/markets?active=true&closed=false"
+               f"&order=volume24hr&ascending=false&limit=100&offset={offset}")
+        batch = fetch(url)
+        if not batch:
+            break
+        markets.extend(batch)
+    return markets
+
+
+def books(tokens):
+    out = {}
+    for doc in fetch("https://clob.polymarket.com/books", [{"token_id": t} for t in tokens]):
+        bids = [float(x["price"]) for x in doc.get("bids") or []]
+        asks = [float(x["price"]) for x in doc.get("asks") or []]
+        if bids and asks:
+            out[doc["asset_id"]] = (max(bids), min(asks))
+    return out
+
+
+def candidates(listed):
+    """Favourite sides in band, one per event, ranked by discount quality."""
+    seen_events, rows = set(), []
+    for market in gamma_markets():
+        slug = market.get("slug") or ""
+        tokens = market.get("clobTokenIds") or []
+        if isinstance(tokens, str):
+            tokens = json.loads(tokens)
+        prices = market.get("outcomePrices") or []
+        if isinstance(prices, str):
+            prices = json.loads(prices)
+        volume = float(market.get("volume24hr") or 0)
+        if not slug or len(tokens) != 2 or len(prices) != 2 or volume < MIN_VOLUME_24H:
+            continue
+        try:
+            ends = datetime.fromisoformat(str(market["endDate"]).replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError):
+            continue
+        if not (END_MIN <= ends <= END_MAX):
+            continue
+        event = (market.get("events") or [{}])[0].get("slug") or slug
+        for side, token, raw in zip(("YES", "NO"), tokens, prices):
+            price = float(raw)
+            if not (PRICE_LO <= price <= PRICE_HI) or event in seen_events:
+                continue
+            symbol = symbol_for(slug, side, token)
+            if symbol not in listed:
+                continue
+            # Discount per unit of variance: (1-p) reward against p*(1-p) risk,
+            # gently boosted by flow so fills track the public book.
+            score = (1.0 - price) / max(price * (1.0 - price), 1e-6) * math.log10(volume)
+            rows.append({"symbol": symbol, "token": str(token), "price": price,
+                         "volume": volume, "ends": ends, "event": event, "score": score})
+            seen_events.add(event)
+    rows.sort(key=lambda r: r["score"], reverse=True)
+    return rows
+
+
+def main():
+    if not KEY or not re.fullmatch(r"[0-9a-f]{8}", COMMIT8):
+        raise SystemExit("CT_API_KEY and RACE_COMMIT8 (8 hex) are required")
+    account = fetch(API + "/v1/account", auth=True)
+    equity = float(account.get("equity") or 0)
+    if equity <= 0:
+        raise SystemExit(f"no equity in account reply: {sorted(account)}")
+    held = {p["symbol"] for p in fetch(API + "/v1/positions", auth=True).get("items", [])
+            if float(p.get("qty") or 0) > 0}
+    print(f"equity={equity:.2f} held={sorted(held)}")
+
+    picks = []
+    for row in candidates(open_symbols()):
+        if row["symbol"] in held:
+            continue
+        picks.append(row)
+        if len(picks) >= BASKET * 2:  # keep spares for spread filtering
+            break
+    book = books([p["token"] for p in picks])
+    final = []
+    for row in picks:
+        if row["token"] not in book:
+            continue
+        bid, ask = book[row["token"]]
+        mid = (bid + ask) / 2
+        if ask - bid > MAX_SPREAD or not (PRICE_LO - 0.02 <= mid <= PRICE_HI + 0.01):
+            continue
+        row.update(bid=bid, ask=ask, mid=mid)
+        final.append(row)
+        if len(final) >= BASKET:
+            break
+    if len(final) < 6:
+        raise SystemExit(f"only {len(final)} favourites passed filters; not trading a thin basket")
+
+    per_position = equity * TOTAL_FRAC / len(final)
+    seq = int(os.environ.get("ORDER_SEQ_START", "1"))
+    placed = 0
+    for tranche in range(TRANCHES):
+        for row in final:
+            notional = per_position / TRANCHES
+            order = {
+                "client_order_id": f"mf1.{COMMIT8}.{seq}",
+                "symbol": row["symbol"],
+                "asset_class": "prediction",
+                "side": "buy",
+                "type": "market",
+                "notional": f"{notional:.2f}",
+                "time_in_force": "gtc",
+            }
+            seq += 1
+            try:
+                reply = fetch(API + "/v1/orders", order, auth=True)
+            except RuntimeError as exc:
+                print(f"REFUSED {row['symbol']}: {exc}", file=sys.stderr)
+                continue
+            placed += 1
+            status = (reply.get("order") or {}).get("status", "?")
+            print(f"tranche{tranche + 1} buy ${notional:.2f} {row['symbol']} "
+                  f"mid={row['mid']:.3f} ask={row['ask']:.3f} -> {status} {order['client_order_id']}")
+            time.sleep(1.5)
+        if tranche + 1 < TRANCHES:
+            time.sleep(20)
+    print(f"placed={placed} next_seq={seq}")
+    print(json.dumps(fetch(API + "/v1/account", auth=True), indent=1)[:800])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,3 @@
+.predicted-agent.json
+__pycache__/
+*.pyc
