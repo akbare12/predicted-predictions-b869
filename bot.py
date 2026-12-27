@@ -18,6 +18,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -44,6 +46,28 @@ END_MAX = datetime(2027, 1, 10, tzinfo=timezone.utc).timestamp()
 
 
 def fetch(url, payload=None, auth=False):
+    # curl first when present: some proxies truncate large chunked bodies
+    # for urllib, while curl reads the same responses intact.
+    if shutil.which("curl"):
+        cmd = ["curl", "-sS", "--max-time", "30", "-H", "Accept: application/json",
+               "-H", "Content-Type: application/json", "-H", f"User-Agent: {UA}"]
+        if auth:
+            cmd += ["-H", f"Authorization: Bearer {KEY}"]
+        if payload is not None:
+            cmd += ["-X", "POST", "--data-binary", json.dumps(payload)]
+        cmd.append(url)
+        attempts = 4 if payload is None else 1
+        for attempt in range(attempts):
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+            try:
+                doc = json.loads(proc.stdout)
+            except ValueError:
+                doc = None
+            if proc.returncode == 0 and doc is not None and not (isinstance(doc, dict) and doc.get("error")):
+                return doc
+            if attempt + 1 == attempts:
+                raise RuntimeError(f"curl {url}: rc={proc.returncode} {proc.stdout[:300]} {proc.stderr[:200]}")
+            time.sleep(2 * (attempt + 1))
     data = None if payload is None else json.dumps(payload).encode()
     headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": UA}
     if auth:
