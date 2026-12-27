@@ -48,11 +48,19 @@ def fetch(url, payload=None, auth=False):
     if auth:
         headers["Authorization"] = f"Bearer {KEY}"
     req = Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
-    try:
-        with urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
-    except HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code} {url}: {exc.read().decode(errors='replace')[:300]}") from exc
+    # GETs are safe to retry on a truncated body; order POSTs are not, since
+    # a retry could double-place, so they get exactly one attempt.
+    attempts = 4 if payload is None else 1
+    for attempt in range(attempts):
+        try:
+            with urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except HTTPError as exc:
+            raise RuntimeError(f"HTTP {exc.code} {url}: {exc.read().decode(errors='replace')[:300]}") from exc
+        except (OSError, ValueError):
+            if attempt + 1 == attempts:
+                raise
+            time.sleep(2 * (attempt + 1))
 
 
 def symbol_for(slug, side, token):
