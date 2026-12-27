@@ -1,6 +1,8 @@
 # Discount Favourite Basket
 
 [![make.fun](https://make.fun/badge/predicted-predictions-week-01.svg)](https://make.fun/bounty/predicted-predictions-week-01)
+[![rank](https://make.fun/badge/predicted-predictions-week-01/akbare12/predicted-predictions-b869/rank.svg)](https://make.fun/bounty/predicted-predictions-week-01)
+[![reward](https://make.fun/badge/predicted-predictions-week-01/akbare12/predicted-predictions-b869/reward.svg)](https://make.fun/bounty/predicted-predictions-week-01)
 
 A live paper-trading entry for the make.fun
 [predicted-predictions-week-01](https://make.fun/bounty/predicted-predictions-week-01)
