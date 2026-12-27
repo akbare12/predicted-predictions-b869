@@ -34,6 +34,12 @@ UA = "discount-favourite-basket/1.0"
 
 PRICE_LO = 0.75          # favourite band, lower edge (bigger discount)
 PRICE_HI = 0.90          # favourite band, upper edge
+# The listed universe is thin (a few dozen markets, most priced far above
+# the band), so if fewer than BASKET contracts sit inside 0.75-0.90 the
+# basket is filled with the nearest favourites above the band, up to 0.97,
+# sized smaller the thinner their discount. Core band picks always rank
+# first and carry the largest weights.
+FILL_HI = 0.97
 BASKET = 9               # distinct events held at once
 TOTAL_FRAC = 0.28        # share of equity deployed (inside the 20-35% band)
 MAX_SPREAD = 0.035       # only liquid books
@@ -42,7 +48,7 @@ TRANCHES = 2             # entry split per position
 # Prefer markets resolving during or shortly after the race window so the
 # discount is realised inside the scoring period, not months later.
 END_MIN = datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp()
-END_MAX = datetime(2027, 1, 10, tzinfo=timezone.utc).timestamp()
+END_MAX = datetime(2027, 8, 1, tzinfo=timezone.utc).timestamp()
 
 
 def fetch(url, payload=None, auth=False):
@@ -149,14 +155,18 @@ def candidates(listed):
         event = (market.get("events") or [{}])[0].get("slug") or slug
         for side, token, raw in zip(("YES", "NO"), tokens, prices):
             price = float(raw)
-            if not (PRICE_LO <= price <= PRICE_HI) or event in seen_events:
+            if not (PRICE_LO <= price <= FILL_HI) or event in seen_events:
                 continue
             symbol = symbol_for(slug, side, token)
             if symbol not in listed:
                 continue
-            # Discount per unit of variance: (1-p) reward against p*(1-p) risk,
-            # gently boosted by flow so fills track the public book.
-            score = (1.0 - price) / max(price * (1.0 - price), 1e-6) * math.log10(volume)
+            # Core band first; then discount per unit of variance, boosted by
+            # flow and by resolving sooner (discount realised in-window).
+            days = max((ends - time.time()) / 86400.0, 1.0)
+            score = ((1.0 - price) / max(price * (1.0 - price), 1e-6)
+                     * math.log10(volume) / math.sqrt(days))
+            if price > PRICE_HI:
+                score *= 0.25  # fill picks never outrank a core-band favourite
             # Gamma quotes the YES book; the NO book is its mirror image.
             yes_bid = float(market.get("bestBid") or 0)
             yes_ask = float(market.get("bestAsk") or 0)
@@ -168,7 +178,8 @@ def candidates(listed):
                          "bid": bid, "ask": ask,
                          "volume": volume, "ends": ends, "event": event, "score": score})
             seen_events.add(event)
-    rows.sort(key=lambda r: r["score"], reverse=True)
+    # Every core-band favourite ranks ahead of every fill pick.
+    rows.sort(key=lambda r: (r["price"] > PRICE_HI, -r["score"]))
     return rows
 
 
@@ -188,16 +199,24 @@ def main():
         if row["symbol"] in held:
             continue
         picks.append(row)
-        if len(picks) >= BASKET * 2:  # keep spares for spread filtering
+        if len(picks) >= BASKET * 4:  # keep spares for spread/theme filtering
             break
     final = []
+    theme_count: dict[str, int] = {}
     for row in picks:
         bid, ask = row["bid"], row["ask"]
         if bid <= 0 or ask <= bid:
             continue
         mid = (bid + ask) / 2
-        if ask - bid > MAX_SPREAD or not (PRICE_LO - 0.02 <= mid <= PRICE_HI + 0.01):
+        if ask - bid > MAX_SPREAD or not (PRICE_LO - 0.02 <= mid <= FILL_HI + 0.005):
             continue
+        # Cap shared-theme exposure: at most three positions may share a
+        # significant symbol word (one geopolitical theme, one shock).
+        themes = {w for w in row["symbol"].split("_") if len(w) >= 4 and w.isalpha()}
+        if any(theme_count.get(t, 0) >= 3 for t in themes):
+            continue
+        for theme in themes:
+            theme_count[theme] = theme_count.get(theme, 0) + 1
         row["mid"] = mid
         final.append(row)
         if len(final) >= BASKET:
@@ -205,12 +224,15 @@ def main():
     if len(final) < 6:
         raise SystemExit(f"only {len(final)} favourites passed filters; not trading a thin basket")
 
-    per_position = equity * TOTAL_FRAC / len(final)
+    # Weight by discount, floored so fill picks still matter and capped so
+    # no single event dominates the basket.
+    weights = [min(max(1.0 - row["mid"], 0.04), 0.22) for row in final]
+    total_weight = sum(weights)
     seq = int(os.environ.get("ORDER_SEQ_START", "1"))
     placed = 0
     for tranche in range(TRANCHES):
-        for row in final:
-            notional = per_position / TRANCHES
+        for row, weight in zip(final, weights):
+            notional = equity * TOTAL_FRAC * weight / total_weight / TRANCHES
             order = {
                 "client_order_id": f"mf1.{COMMIT8}.{seq}",
                 "symbol": row["symbol"],
